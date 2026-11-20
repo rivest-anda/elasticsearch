@@ -207,7 +207,7 @@ public class PromqlVerifierTests extends ESTestCase {
     public void testLogicalSetBinaryOperators() {
         List.of("and", "unless").forEach(op -> {
             // metric op metric: and/unless (INTERSECT/SUBTRACT) are not supported yet.
-            tsdb.error(
+            mixedTsdb.error(
                 "PROMQL index=test step=5m foo " + op + " bar",
                 containsString("set operator [" + op + "] is not supported at this time")
             );
@@ -260,7 +260,7 @@ public class PromqlVerifierTests extends ESTestCase {
 
     public void testNestedUnionIsRejected() {
         // `or` is only supported at the top level; nested inside an aggregation it is rejected.
-        tsdb.error(
+        mixedTsdb.error(
             "PROMQL index=test step=5m sum(network.bytes_in or network.connections)",
             containsString("set operator [or] is only supported at the top-level at this time")
         );
@@ -268,12 +268,19 @@ public class PromqlVerifierTests extends ESTestCase {
 
     /**
      * An {@code or} below a function is nested, even when it equals one of the top-level chain: the chain is a set of nodes,
-     * not of equal expressions. Accepting it failed the translation with a 500.
+     * not of equal expressions. Accepting it failed the translation with a 500. Where the label container functions are on
+     * the nested {@code or} translates; nodes without them reject it.
      */
     public void testNestedUnionEqualToTopLevelUnionIsRejected() {
         String ab = "network.bytes_in or network.connections";
         String sumAb = "sum by (host) (network.bytes_in) or sum by (host) (network.connections)";
         String abc = "network.bytes_in or network.connections or network.bytes_out";
+        TestAnalyzer currentNodes = analyzer().addIndex("test", "tsdb-mapping.json", IndexMode.TIME_SERIES)
+            .unmappedResolution(UnmappedResolution.NULLIFY)
+            .minimumTransportVersion(TransportVersion.current());
+        TestAnalyzer oldNodes = analyzer().addIndex("test", "tsdb-mapping.json", IndexMode.TIME_SERIES)
+            .unmappedResolution(UnmappedResolution.NULLIFY)
+            .minimumTransportVersion(TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN));
         for (String query : List.of(
             "(" + ab + ") or abs(" + ab + ")",
             "(" + ab + ") or ceil(" + ab + ")",
@@ -282,7 +289,10 @@ public class PromqlVerifierTests extends ESTestCase {
             "(" + sumAb + ") or abs(" + sumAb + ")",
             "(" + abc + ") or abs(" + abc + ")"
         )) {
-            tsdb.error(
+            if (EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()) {
+                assertTrue(query, currentNodes.query("PROMQL index=test step=5m " + query).resolved());
+            }
+            oldNodes.error(
                 "PROMQL index=test step=5m " + query,
                 containsString("set operator [or] is only supported at the top-level at this time")
             );
