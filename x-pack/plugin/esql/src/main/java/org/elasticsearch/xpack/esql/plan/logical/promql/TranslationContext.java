@@ -443,6 +443,15 @@ public record TranslationContext(
                     packings.add(mapOpen(skip));
                 }
             }
+            NameId signatureId = null;
+            if (enableTsMetaFunctions()) {
+                // Branches carry their labels in different ways - an aggregate by labels as columns, a selector in its label
+                // container - so each matches on the container of all its labels, without the metric name where results drop it.
+                Expression labels = labels(ir);
+                Alias signature = new Alias(source, SIGNATURE, dropsMetricName() ? unset(labels, Stream.of(LabelMatcher.NAME)) : labels);
+                ir = ir.with(new Eval(source, ir.plan(), List.of(signature)), ir.schema(), ir.value());
+                signatureId = signature.id();
+            }
             LogicalPlan branchPlan = emitNullsFilter(source, emitTimeSeriesAlias(ir, new NameId()), ir.valueColumn());
             branchPlan = alignLabelColumnNames(branchPlan, columnNamesByLabel);
             var branchTagExpression = new Alias(source, cmd.branchColumnName(), new Literal(source, i, DataType.INTEGER));
@@ -451,12 +460,15 @@ public record TranslationContext(
             // consumer assumes their layout matches output() exactly. An Eval below (e.g. the value double-cast)
             // can name-shadow an existing column: the shadowed attribute leaves output() but its channel stays
             // in the page. An explicit projection pins the page layout to the branch output (see #158164).
-            // It keeps the columns of the result and the branch tag. A branch may carry more, as the values of the operands
-            // of a binary operator between two aggregates or the labels a topk partitions by. They are no part of a series:
-            // kept, they would key the dedup below, null in every other branch, and no row would meet one of another branch.
+            // It keeps the columns of the result, the signature the dedup keys on and the branch tag. A branch may carry more,
+            // as the values of the operands of a binary operator between two aggregates or the labels a topk partitions by.
+            // They are no part of a series: kept, they would key the dedup below, null in every other branch, and no row would
+            // meet one of another branch.
             List<Attribute> columns = new ArrayList<>();
             for (Attribute attribute : tagged.output()) {
-                if (attribute.id().equals(branchTagExpression.id()) || declared.contains(mapFinite(attribute))) {
+                if (attribute.id().equals(branchTagExpression.id())
+                    || attribute.id().equals(signatureId)
+                    || declared.contains(mapFinite(attribute))) {
                     columns.add(attribute);
                 }
             }
@@ -468,27 +480,26 @@ public record TranslationContext(
         List<Attribute> unionOutput = VectorBinarySet.unionOutputByName(branchPlans);
         var union = new UnionAll(source, branchPlans, unionOutput);
 
-        // Left-preferring dedup: group by every column except the value and the branch tag, keep the lowest branch. Where
-        // results drop the metric name a series' labels group without it, which Prometheus' or leaves out: translateFinal
-        // rejects an operand outputting it, so each holds one series per label set.
+        // Left-preferring dedup: group by every column except the value and the branch tag, keep the lowest branch. With the
+        // label container functions a series groups by its step and its signature, which holds every label it has, without
+        // the metric name where results drop it, as Prometheus' or leaves it out: translateFinal flattens no operand
+        // outputting it, so each holds one series per label set.
         var groupings = new ArrayList<Expression>();
         Attribute branchAttr = null;
-        LogicalPlan plan = union;
         for (Attribute attr : unionOutput) {
-            if (attr.name().equals(cmd.branchColumnName())) {
+            String name = attr.name();
+            if (name.equals(cmd.branchColumnName())) {
                 branchAttr = attr;
-            } else if (packings.contains(attr.name())) {
-                continue;
-            } else if (attr.name().equals(MetadataAttribute.TIMESERIES) && dropsMetricName()) {
-                Alias signature = new Alias(source, SIGNATURE, unset(attr, Stream.of(LabelMatcher.NAME)));
-                plan = new Eval(source, plan, List.of(signature));
-                groupings.add(signature.toAttribute());
-            } else if (attr.name().equals(cmd.valueColumnName()) == false) {
+            } else if (enableTsMetaFunctions()) {
+                if (name.equals(SIGNATURE) || name.equals(cmd.stepColumnName())) {
+                    groupings.add(attr);
+                }
+            } else if (packings.contains(name) == false && name.equals(cmd.valueColumnName()) == false) {
                 groupings.add(attr);
             }
         }
         var order = new Order(source, branchAttr, Order.OrderDirection.ASC, Order.NullsPosition.LAST);
-        return new TopNBy(source, plan, List.of(order), new Literal(source, 1, DataType.INTEGER), groupings);
+        return new TopNBy(source, union, List.of(order), new Literal(source, 1, DataType.INTEGER), groupings);
     }
 
     /**
