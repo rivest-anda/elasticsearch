@@ -394,7 +394,8 @@ public class PromqlPlanSetOperatorTests extends AbstractPromqlPlanOptimizerTests
      * Asserts, with and without the label container functions, that each branch of the union outputs no column but the
      * value, {@code keys} and the branch tag, and that the dedup groups on exactly {@code keys}, given in their order. With
      * the functions a branch also carries the signature of its labels, or lines up as one container of all its labels where
-     * an operand keeps them in {@code _timeseries}, and the dedup groups on the step and the signature.
+     * an operand keeps them in {@code _timeseries}, and the dedup groups on the step and the signature. A label the plan
+     * reads out of the container may travel up as a column of its own, under a temporary name, which keys nothing.
      */
     private void assertUnionKeys(String promql, String... keys) {
         TransportVersion old = TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
@@ -409,7 +410,8 @@ public class PromqlPlanSetOperatorTests extends AbstractPromqlPlanOptimizerTests
                 for (Attribute column : branch.output()) {
                     String name = column.name();
                     boolean result = name.equals("v") || List.of(keys).contains(name) || grouped.contains(name) || labels.contains(name);
-                    assertTrue(promql + " carries [" + name + "]", result || name.equals("_branch"));
+                    boolean carried = functions && name.startsWith("$$promql_label$");
+                    assertTrue(promql + " carries [" + name + "]", result || carried || name.equals("_branch"));
                 }
             }
             assertThat(promql, unionKeys(plan), equalTo(grouped));
